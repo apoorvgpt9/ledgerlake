@@ -57,6 +57,28 @@ Before you comment, skim the latest handoff note in `PROGRESS.md`. If a phase is
 problem for two sessions, mention the problem in your comment, for example
 "Phase 3 SCD2 out-of-order test is failing: fix that first".
 
+## 3b. Or let it run unattended (laptop lid closed)
+
+`.github/workflows/copilot-auto-continue.yml` checks every 10 minutes. When Copilot's session has
+ended and `PROGRESS.md` still has phases left, it posts the continue comment for you. It stops when
+every phase is done, after 14 comments, or after two comments in a row with no new commit.
+
+It has to post as you, because Copilot ignores comments from bots. Set it up once:
+
+1. Create a fine-grained personal access token at github.com/settings/personal-access-tokens/new.
+   Limit it to this repository only, set it to expire in 7 days, and give it these permissions:
+   Actions: Read, Contents: Read, Issues: Read and write, Pull requests: Read and write.
+2. Save it as a repository secret (this command asks you to paste the token):
+
+```bash
+gh secret set COPILOT_NUDGE_TOKEN -R apoorvgpt9/ledgerlake
+```
+
+Start session 1 as a **Cloud** session, not a Local or Copilot CLI one, because those run on your
+laptop and stop when it sleeps. Then you can close the lid. To test it without posting a comment,
+go to the Actions tab, open **Copilot auto-continue** and choose **Run workflow**. The default is
+a dry run.
+
 ## 4. Finish
 
 When every phase in `PROGRESS.md` shows `DONE` and `docs/acceptance.md` is all passing:

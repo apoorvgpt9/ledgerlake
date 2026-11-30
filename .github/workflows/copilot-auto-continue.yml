@@ -1,0 +1,77 @@
+name: Copilot auto-continue
+
+# Keeps the multi-session build going while nobody is watching: when Copilot's session on
+# its PR has ended and PROGRESS.md still has phases left, post the "continue" comment as you.
+# Needs secret COPILOT_NUDGE_TOKEN (fine-grained PAT for this repo only), because Copilot
+# ignores @copilot mentions from bots such as github-actions[bot].
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Log the decision without commenting"
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency: copilot-auto-continue
+
+jobs:
+  continue:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Post continue comment if Copilot is idle
+        env:
+          GH_TOKEN: ${{ secrets.COPILOT_NUDGE_TOKEN }}
+          R: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run || 'false' }}
+          MAX_NUDGES: "14"
+        run: |
+          set -euo pipefail
+          if [ -z "$GH_TOKEN" ]; then echo "No COPILOT_NUDGE_TOKEN secret set; skipping."; exit 0; fi
+          now=$(date -u +%s)
+          epoch() { if [ -n "${1:-}" ] && [ "$1" != null ]; then date -u -d "$1" +%s; else echo 0; fi; }
+
+          pr=$(gh pr list -R "$R" --state open --json number,headRefName \
+            --jq '[.[] | select(.headRefName | startswith("copilot/"))][0].number // empty')
+          if [ -z "$pr" ]; then echo "No open Copilot PR yet."; exit 0; fi
+          read -r branch head_sha < <(gh pr view "$pr" -R "$R" --json headRefName,headRefOid -q '"\(.headRefName) \(.headRefOid)"')
+
+          progress=$(gh api "repos/$R/contents/PROGRESS.md?ref=$head_sha" -q .content | base64 -d)
+          if ! grep -qE '\| *(TODO|IN PROGRESS) *\|' <<<"$progress"; then
+            echo "No TODO or IN PROGRESS phases left in PROGRESS.md; build finished."; exit 0
+          fi
+
+          # Copilot's own session shows up as a non-standard Actions run on its branch.
+          busy=$(gh run list -R "$R" --branch "$branch" --limit 30 --json status,event \
+            --jq '[.[] | select(.status != "completed")
+                       | select(.event as $e | ["pull_request","pull_request_target","push","schedule","workflow_dispatch"] | index($e) | not)]
+                  | length')
+          last_commit=$(epoch "$(gh api "repos/$R/commits/$head_sha" -q .commit.committer.date)")
+          nudges=$(gh api --paginate "repos/$R/issues/$pr/comments" \
+            --jq '.[] | select(.body | contains("<!-- auto-continue -->")) | .created_at')
+          count=$(grep -c . <<<"$nudges" || true)
+          last_nudge=$(epoch "$(tail -n1 <<<"$nudges")")
+          prev_nudge=$(epoch "$(tail -n2 <<<"$nudges" | head -n1)")
+
+          echo "PR #$pr ($branch): busy_runs=$busy, last commit $(( (now - last_commit) / 60 )) min ago, nudges=$count, last nudge $(( (now - last_nudge) / 60 )) min ago"
+          if [ "$busy" -gt 0 ]; then echo "Copilot session is running."; exit 0; fi
+          # Backup signal in case Copilot's runs aren't visible: the session rules commit every ~10 min.
+          if [ $((now - last_commit)) -lt 900 ]; then echo "Commit in the last 15 min; assuming Copilot is still working."; exit 0; fi
+          if [ $((now - last_nudge)) -lt 1200 ]; then echo "Already nudged in the last 20 min."; exit 0; fi
+          if [ "$count" -ge "$MAX_NUDGES" ]; then echo "Reached MAX_NUDGES=$MAX_NUDGES; not continuing."; exit 0; fi
+          if [ "$count" -ge 2 ] && [ "$last_commit" -lt "$prev_nudge" ]; then
+            echo "No commit since the last two nudges; Copilot looks stuck, so stopping."; exit 0
+          fi
+          if [ "$DRY_RUN" = "true" ]; then echo "DRY RUN: would post the continue comment."; exit 0; fi
+
+          gh pr comment "$pr" -R "$R" --body-file - <<'EOF'
+          @copilot Continue LedgerLake: follow the session protocol in .github/copilot-instructions.md, resume from the handoff in PROGRESS.md, and complete as many phases as fit in this session.
+
+          <!-- auto-continue -->
+          EOF
+          echo "Posted continue comment."
