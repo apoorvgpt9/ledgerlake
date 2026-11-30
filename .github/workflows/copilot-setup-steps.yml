@@ -1,0 +1,46 @@
+# Runs before every Copilot cloud agent session (outside the agent firewall),
+# so each ~59-min session starts with Java, Python deps and Delta jars ready.
+name: "Copilot Setup Steps"
+
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/copilot-setup-steps.yml]
+  pull_request:
+    paths: [.github/workflows/copilot-setup-steps.yml]
+
+jobs:
+  copilot-setup-steps:   # job name must be exactly this
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install Python dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Warm Delta Lake jar cache (Maven download happens here, not inside the session)
+        run: |
+          python - <<'EOF'
+          from delta import configure_spark_with_delta_pip
+          from pyspark.sql import SparkSession
+          b = (SparkSession.builder.master("local[1]")
+               .config("spark.sql.extensions", "io.delta.sql.DeltaSparkSessionExtension")
+               .config("spark.sql.catalog.spark_catalog", "org.apache.spark.sql.delta.catalog.DeltaCatalog"))
+          s = configure_spark_with_delta_pip(b).getOrCreate()
+          s.range(1).write.format("delta").mode("overwrite").save("/tmp/delta_warmup")
+          print("delta ok:", s.read.format("delta").load("/tmp/delta_warmup").count())
+          s.stop()
+          EOF
